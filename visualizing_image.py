@@ -104,25 +104,42 @@ class SingleImageViz:
             )
         )
 
+    def _to_numpy(self, value):
+        if value is None:
+            return None
+        if isinstance(value, torch.Tensor):
+            value = value.detach().cpu().numpy()
+        elif isinstance(value, list):
+            value = np.array(value)
+        return value
+
+    def _prepare_optional_array(self, value, name):
+        value = self._to_numpy(value)
+        if value is None:
+            return None
+        if value.ndim > 1:
+            value = value[0]
+        if value.ndim != 1:
+            raise ValueError(f"{name} must be one-dimensional after squeezing.")
+        return value
+
     def draw_boxes(self, boxes, obj_ids=None, obj_scores=None, attr_ids=None, attr_scores=None):
-        if len(boxes.shape) > 2:
+        boxes = self._to_numpy(boxes)
+        if boxes is None:
+            raise ValueError("boxes cannot be None")
+        if boxes.ndim > 2:
             boxes = boxes[0]
-        if len(obj_ids.shape) > 1:
-            obj_ids = obj_ids[0]
-        if len(obj_scores.shape) > 1:
-            obj_scores = obj_scores[0]
-        if len(attr_ids.shape) > 1:
-            attr_ids = attr_ids[0]
-        if len(attr_scores.shape) > 1:
-            attr_scores = attr_scores[0]
-        if isinstance(boxes, torch.Tensor):
-            boxes = boxes.numpy()
-        if isinstance(boxes, list):
-            boxes = np.array(boxes)
-        assert isinstance(boxes, np.ndarray)
+        if boxes.ndim != 2 or boxes.shape[1] != 4:
+            raise ValueError("boxes must have shape [N, 4]")
+
+        obj_ids = self._prepare_optional_array(obj_ids, "obj_ids")
+        obj_scores = self._prepare_optional_array(obj_scores, "obj_scores")
+        attr_ids = self._prepare_optional_array(attr_ids, "attr_ids")
+        attr_scores = self._prepare_optional_array(attr_scores, "attr_scores")
+
         areas = np.prod(boxes[:, 2:] - boxes[:, :2], axis=1)
         sorted_idxs = np.argsort(-areas).tolist()
-        boxes = boxes[sorted_idxs] if boxes is not None else None
+        boxes = boxes[sorted_idxs]
         obj_ids = obj_ids[sorted_idxs] if obj_ids is not None else None
         obj_scores = obj_scores[sorted_idxs] if obj_scores is not None else None
         attr_ids = attr_ids[sorted_idxs] if attr_ids is not None else None
@@ -130,11 +147,25 @@ class SingleImageViz:
 
         assigned_colors = [self._random_color(maximum=1) for _ in range(len(boxes))]
         assigned_colors = [assigned_colors[idx] for idx in sorted_idxs]
+        labels = None
         if obj_ids is not None:
-            labels = self._create_text_labels_attr(obj_ids, obj_scores, attr_ids, attr_scores)
-            for i in range(len(boxes)):
-                color = assigned_colors[i]
-                self.add_box(boxes[i], color)
+            if len(obj_ids) != len(boxes):
+                raise ValueError("obj_ids must have the same length as boxes")
+            if obj_scores is not None and len(obj_scores) != len(boxes):
+                raise ValueError("obj_scores must have the same length as boxes")
+            if attr_ids is not None or attr_scores is not None:
+                if attr_ids is None or attr_scores is None:
+                    raise ValueError("attr_ids and attr_scores must both be provided")
+                if len(attr_ids) != len(boxes) or len(attr_scores) != len(boxes):
+                    raise ValueError("Attribute arrays must have the same length as boxes")
+                labels = self._create_text_labels_attr(obj_ids, obj_scores, attr_ids, attr_scores)
+            else:
+                labels = self._create_text_labels(obj_ids, obj_scores)
+
+        for i in range(len(boxes)):
+            color = assigned_colors[i]
+            self.add_box(boxes[i], color)
+            if labels is not None:
                 self.draw_labels(labels[i], boxes[i], color)
 
     def draw_labels(self, label, box, color):
@@ -203,8 +234,12 @@ class SingleImageViz:
             self.fig.savefig(saveas)
 
     def _create_text_labels_attr(self, classes, scores, attr_classes, attr_scores):
-        labels = [self.id2obj[i] for i in classes]
-        attr_labels = [self.id2attr[i] for i in attr_classes]
+        labels = [self.id2obj[i] if self.id2obj is not None else str(i) for i in classes]
+        attr_labels = [self.id2attr[i] if self.id2attr is not None else str(i) for i in attr_classes]
+        if scores is None:
+            scores = np.ones(len(classes))
+        if attr_scores is None:
+            attr_scores = np.ones(len(attr_classes))
         labels = [
             f"{label} {score:.2f} {attr} {attr_score:.2f}"
             for label, score, attr, attr_score in zip(labels, scores, attr_labels, attr_scores)
@@ -212,12 +247,9 @@ class SingleImageViz:
         return labels
 
     def _create_text_labels(self, classes, scores):
-        labels = [self.id2obj[i] for i in classes]
+        labels = [self.id2obj[i] if self.id2obj is not None else str(i) for i in classes]
         if scores is not None:
-            if labels is None:
-                labels = ["{:.0f}%".format(s * 100) for s in scores]
-            else:
-                labels = ["{} {:.0f}%".format(li, s * 100) for li, s in zip(labels, scores)]
+            labels = ["{} {:.0f}%".format(li, s * 100) for li, s in zip(labels, scores)]
         return labels
 
     def _random_color(self, maximum=255):

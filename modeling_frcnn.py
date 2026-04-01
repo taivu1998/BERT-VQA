@@ -59,34 +59,41 @@ def pad_list_tensors(
         location = "cpu"
     assert return_tensors in {"pt", "np", None}
     assert padding in {"max_detections", "max_batch", None}
-    new = []
     if padding is None:
         if return_tensors is None:
             return list_tensors
-        elif return_tensors == "pt":
-            if not isinstance(list_tensors, torch.Tensor):
-                return torch.stack(list_tensors).to(location)
-            else:
+        if return_tensors == "pt":
+            if isinstance(list_tensors, torch.Tensor):
                 return list_tensors.to(location)
-        else:
-            if not isinstance(list_tensors, list):
-                return np.array(list_tensors.to(location))
+            return torch.stack(list_tensors).to(location)
+        if isinstance(list_tensors, torch.Tensor):
+            tensor = list_tensors.to(location)
+            if location == "cpu":
+                tensor = tensor.cpu()
+            return tensor.numpy()
+        arrays = []
+        for tensor_i in list_tensors:
+            if isinstance(tensor_i, torch.Tensor):
+                tensor_i = tensor_i.cpu() if location == "cpu" else tensor_i.to(location)
+                arrays.append(tensor_i.numpy())
             else:
-                return list_tensors.to(location)
+                arrays.append(np.asarray(tensor_i))
+        return np.stack(arrays, axis=0)
     if padding == "max_detections":
         assert max_detections is not None, "specify max number of detections per batch"
     elif padding == "max_batch":
         max_detections = max(preds_per_image)
+    new = []
     for i in range(len(list_tensors)):
         too_small = False
-        tensor_i = list_tensors.pop(0)
+        tensor_i = list_tensors[i]
         if tensor_i.ndim < 2:
             too_small = True
             tensor_i = tensor_i.unsqueeze(-1)
         assert isinstance(tensor_i, torch.Tensor)
         tensor_i = nn.functional.pad(
             input=tensor_i,
-            pad=(0, 0, 0, max_detections - preds_per_image[i]),
+            pad=(0, 0, 0, max_detections - int(preds_per_image[i])),
             mode="constant",
             value=pad_value,
         )
@@ -96,7 +103,7 @@ def pad_list_tensors(
             if location == "cpu":
                 tensor_i = tensor_i.cpu()
             tensor_i = tensor_i.tolist()
-        if return_tensors == "np":
+        elif return_tensors == "np":
             if location == "cpu":
                 tensor_i = tensor_i.cpu()
             tensor_i = tensor_i.numpy()
@@ -106,10 +113,9 @@ def pad_list_tensors(
         new.append(tensor_i)
     if return_tensors == "np":
         return np.stack(new, axis=0)
-    elif return_tensors == "pt" and not isinstance(new, torch.Tensor):
+    if return_tensors == "pt" and not isinstance(new, torch.Tensor):
         return torch.stack(new, dim=0)
-    else:
-        return list_tensors
+    return new
 
 
 def do_nms(boxes, scores, image_shape, score_thresh, nms_thresh, mind, maxd):

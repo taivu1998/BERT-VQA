@@ -16,6 +16,7 @@
  limitations under the License.import copy
  """
 
+import ast
 import copy
 import fnmatch
 import json
@@ -40,9 +41,15 @@ import numpy as np
 from PIL import Image
 from tqdm.auto import tqdm
 
-import cv2
+try:
+    import cv2
+except ImportError:  # pragma: no cover - import safety for tests/dev environments
+    cv2 = None
 import requests
-import wget
+try:
+    import wget
+except ImportError:  # pragma: no cover - import safety for tests/dev environments
+    wget = None
 from filelock import FileLock
 from yaml import Loader, dump, load
 
@@ -77,6 +84,7 @@ PYTORCH_TRANSFORMERS_CACHE = os.getenv("PYTORCH_TRANSFORMERS_CACHE", PYTORCH_PRE
 TRANSFORMERS_CACHE = os.getenv("TRANSFORMERS_CACHE", PYTORCH_TRANSFORMERS_CACHE)
 WEIGHTS_NAME = "pytorch_model.bin"
 CONFIG_NAME = "config.yaml"
+REQUEST_TIMEOUT = 10
 
 
 def load_labels(objs=OBJECTS, attrs=ATTRIBUTES):
@@ -100,8 +108,8 @@ def load_checkpoint(ckp):
         v = ckp.pop(k)
         if isinstance(v, np.ndarray):
             v = torch.tensor(v)
-        else:
-            assert isinstance(v, torch.tensor), type(v)
+        elif not isinstance(v, torch.Tensor):
+            raise TypeError(f"Unsupported checkpoint value type for {k}: {type(v).__name__}")
         r[k] = v
     return r
 
@@ -196,6 +204,7 @@ class Config:
             config_file = pretrained_model_name_or_path
         else:
             config_file = hf_bucket_url(pretrained_model_name_or_path, filename=CONFIG_NAME, use_cdn=False)
+        original_config_file = config_file
 
         try:
             # Load from URL or cache if already cached
@@ -211,13 +220,11 @@ class Config:
             if resolved_config_file is None:
                 raise EnvironmentError
 
-            config_file = Config.load_yaml(resolved_config_file)
-
         except EnvironmentError:
             msg = "Can't load config for"
             raise EnvironmentError(msg)
 
-        if resolved_config_file == config_file:
+        if resolved_config_file == original_config_file:
             print("loading configuration file from path")
         else:
             print("loading configuration file cache")
@@ -273,7 +280,8 @@ def http_get(
     headers = {"user-agent": ua}
     if resume_size > 0:
         headers["Range"] = "bytes=%d-" % (resume_size,)
-    response = requests.get(url, stream=True, proxies=proxies, headers=headers)
+    response = requests.get(url, stream=True, proxies=proxies, headers=headers, timeout=REQUEST_TIMEOUT)
+    response.raise_for_status()
     if response.status_code == 416:  # Range not satisfiable
         return
     content_length = response.headers.get("Content-Length")
@@ -316,7 +324,7 @@ def get_from_cache(
             response = requests.head(url, allow_redirects=True, proxies=proxies, timeout=etag_timeout)
             if response.status_code == 200:
                 etag = response.headers.get("ETag")
-        except (EnvironmentError, requests.exceptions.Timeout):
+        except (EnvironmentError, requests.exceptions.RequestException):
             # etag is already None
             pass
 
@@ -497,34 +505,51 @@ def cached_path(
     return output_path
 
 
+def _parse_text_payload(text, delim=","):
+    stripped = text.strip()
+    if not stripped:
+        return []
+    for parser in (json.loads, ast.literal_eval):
+        try:
+            return parser(stripped)
+        except (ValueError, SyntaxError, TypeError, json.JSONDecodeError):
+            continue
+    if delim and delim in stripped and "\n" not in stripped:
+        return [chunk.strip() for chunk in stripped.split(delim) if chunk.strip()]
+    return [line.strip() for line in stripped.splitlines() if line.strip()]
+
+
 def get_data(query, delim=","):
-    assert isinstance(query, str)
+    if not isinstance(query, str):
+        raise TypeError("query must be a string path or URL")
     if os.path.isfile(query):
         with open(query) as f:
-            data = eval(f.read())
-    else:
-        req = requests.get(query)
-        try:
-            data = requests.json()
-        except Exception:
-            data = req.content.decode()
-            assert data is not None, "could not connect"
-            try:
-                data = eval(data)
-            except Exception:
-                data = data.split("\n")
+            return _parse_text_payload(f.read(), delim=delim)
+
+    req = requests.get(query, timeout=REQUEST_TIMEOUT)
+    req.raise_for_status()
+    try:
+        return req.json()
+    except ValueError:
+        data = req.content.decode()
+        if data is None:
+            raise ValueError(f"could not connect to {query}")
+        return _parse_text_payload(data, delim=delim)
+    finally:
         req.close()
-    return data
 
 
 def get_image_from_url(url):
-    response = requests.get(url)
+    response = requests.get(url, timeout=REQUEST_TIMEOUT)
+    response.raise_for_status()
     img = np.array(Image.open(BytesIO(response.content)))
     return img
 
 
 # to load legacy frcnn checkpoint from detectron
 def load_frcnn_pkl_from_url(url):
+    if wget is None:
+        raise ImportError("wget is required to download legacy FRCNN checkpoints.")
     fn = url.split("/")[-1]
     if fn not in os.listdir(os.getcwd()):
         wget.download(url)
@@ -546,17 +571,19 @@ def get_demo_path():
 
 
 def img_tensorize(im, input_format="RGB"):
-    assert isinstance(im, str)
+    if cv2 is None:
+        raise ImportError("opencv-python is required to load images.")
+    if not isinstance(im, str):
+        raise TypeError("Image input must be a path string.")
     img = cv2.imread(im)
-    # if os.path.isfile(im):
-    #     img = cv2.imread(im)
-    # else:
-    #     img = get_image_from_url(im)
-    #     assert img is not None, f"could not connect to: {im}"
-    img = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+    if img is None:
+        raise FileNotFoundError(f"Could not read image: {im}")
+    input_format = input_format.upper()
     if input_format == "RGB":
-        img = img[:, :, ::-1]
-    return img
+        return cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+    if input_format == "BGR":
+        return img
+    raise ValueError(f"Unsupported input format: {input_format}")
 
 
 def chunk(images, batch=1):

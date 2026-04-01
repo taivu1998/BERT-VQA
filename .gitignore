@@ -7,3 +7,9 @@
 Thumbs.db
 ehthumbs.db
 Desktop.ini
+
+# Local review artifacts
+REVIEW_IMPROVEMENT_PLAN.local.md
+
+# Python caches
+__pycache__/

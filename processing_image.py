@@ -41,10 +41,10 @@ class ResizeShortestEdge:
         img_augs = []
         for img in imgs:
             h, w = img.shape[:2]
-            # later: provide list and randomly choose index for resize
             size = np.random.randint(self.short_edge_length[0], self.short_edge_length[1] + 1)
             if size == 0:
-                return img
+                img_augs.append(img)
+                continue
             scale = size * 1.0 / min(h, w)
             if h < w:
                 newh, neww = size, scale * w
@@ -62,7 +62,7 @@ class ResizeShortestEdge:
                 pil_image = pil_image.resize((neww, newh), Image.BILINEAR)
                 img = np.asarray(pil_image)
             else:
-                img = img.permute(2, 0, 1).unsqueeze(0)  # 3, 0, 1)  # hw(c) -> nchw
+                img = img.permute(2, 0, 1).unsqueeze(0)
                 img = nn.functional.interpolate(
                     img, (newh, neww), mode=self.interp_method, align_corners=False
                 ).squeeze(0)
@@ -77,18 +77,13 @@ class Preprocess:
         self.input_format = cfg.INPUT.FORMAT
         self.size_divisibility = cfg.SIZE_DIVISIBILITY
         self.pad_value = cfg.PAD_VALUE
-        self.max_image_size = cfg.INPUT.MAX_SIZE_TEST
         self.device = cfg.MODEL.DEVICE
         self.pixel_std = torch.tensor(cfg.MODEL.PIXEL_STD).to(self.device).view(len(cfg.MODEL.PIXEL_STD), 1, 1)
         self.pixel_mean = torch.tensor(cfg.MODEL.PIXEL_MEAN).to(self.device).view(len(cfg.MODEL.PIXEL_STD), 1, 1)
         self.normalizer = lambda x: (x - self.pixel_mean) / self.pixel_std
 
     def pad(self, images):
-        # max_size = tuple(max(s) for s in zip(*[img.shape for img in images]))
-        # print(max_size)
-        max_size = (3, 700, self.max_image_size)
-        # print(max_size)
-        images = [im[:, :min(max_size[1], im.shape[1]), :min(max_size[2], im.shape[2])] for im in images]
+        max_size = tuple(max(s) for s in zip(*[img.shape for img in images]))
         image_sizes = [im.shape[-2:] for im in images]
         images = [
             nn.functional.pad(
@@ -101,41 +96,30 @@ class Preprocess:
 
         return torch.stack(images), torch.tensor(image_sizes)
 
+    def _prepare_image(self, image):
+        if isinstance(image, torch.Tensor):
+            return image.to(self.device).float()
+        return torch.as_tensor(img_tensorize(image, input_format=self.input_format)).to(self.device).float()
+
     def __call__(self, images, single_image=False):
         with torch.no_grad():
             if not isinstance(images, list):
                 images = [images]
-            if single_image:
-                assert len(images) == 1
-            for i in range(len(images)):
-                if isinstance(images[i], torch.Tensor):
-                    images.insert(i, images.pop(i).to(self.device).float())
-                elif not isinstance(images[i], torch.Tensor):
-                    images.insert(
-                        i,
-                        torch.as_tensor(img_tensorize(images.pop(i), input_format=self.input_format))
-                        .to(self.device)
-                        .float(),
-                    )
-            # resize smallest edge
+            if single_image and len(images) != 1:
+                raise ValueError("single_image=True expects exactly one image.")
+
+            images = [self._prepare_image(image) for image in images]
             raw_sizes = torch.tensor([im.shape[:2] for im in images])
             images = self.aug(images)
-            # transpose images and convert to torch tensors
-            # images = [torch.as_tensor(i.astype("float32")).permute(2, 0, 1).to(self.device) for i in images]
-            # now normalize before pad to avoid useless arithmetic
             images = [self.normalizer(x) for x in images]
-            # now pad them to do the following operations
             images, sizes = self.pad(images)
-            # Normalize
 
             if self.size_divisibility > 0:
                 raise NotImplementedError()
-            # pad
             scales_yx = torch.true_divide(raw_sizes, sizes)
             if single_image:
                 return images[0], sizes[0], scales_yx[0]
-            else:
-                return images, sizes, scales_yx
+            return images, sizes, scales_yx
 
 
 def _scale_box(boxes, scale_yx):
